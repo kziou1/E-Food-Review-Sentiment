@@ -1,0 +1,10 @@
+jupyterlab
+pandas
+numpy
+scipy
+scikit-learn
+xgboost
+matplotlib
+requests
+vaderSentiment
+jinja2

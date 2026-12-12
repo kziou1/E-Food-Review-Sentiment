@@ -1,0 +1,222 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\usepackage{microtype}
+\usepackage{enumitem}
+\setlist{nosep,leftmargin=1.2em}
+\captionsetup{font=small,labelfont=bf}
+\newcommand{\teamname}{TeamName}
+
+\title{\vspace{-1.2cm}Project 3: Sentiment Analysis of efood Reviews in Volos}
+\date{19 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{center}
+    \begin{tabular}{c c c}
+        \textbf{Kostandin Ziu} & \hspace{2cm} & \textbf{Georgios Garoufalis} \\
+    \end{tabular}
+\end{center}
+
+\vspace{1em}
+
+\begin{abstract}
+\noindent We want to detect dissatisfied efood customers automatically from the text of their review. We turn each review into a vector in four ways (bag of words, TF-IDF, VADER scores, Ollama embeddings), train Naive Bayes and five other classifiers on each and compare them with a local LLM (\texttt{qwen2.5:7b}) that used zero-shot and with retrieved examples. The best models reach an F1 of the negative class of about 0.85-0.86 on 1149 held-out reviews. TF-IDF with a linear model is almost as good as the best model and costs seconds. The LLM is much slower and clearly worse (F1 0.54-0.61), because it labels too many reviews as negative. The differences between the top methods are within the statistical noise. We recommend TF-IDF with logistic regression.
+\end{abstract}
+
+\section{Data, label and evaluation}
+The data are 5840 reviews of 106 food shops in Volos. Each review has a Greek text, a Google translation to English, and 1-5 star ratings for quality, service and delivery time. A review is \textbf{negative} ($y=1$) if its lowest rating is below 3. We removed 91 reviews without any words, '.' or emoji only, which leaves us with 5749 reviews, of which 1099 (19.1\%) are negative. The reviewer's first names were dropped immediately as they are personal data and useless for the task.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{data.png}
+\caption{Class balance, star ratings and review length. Negative reviews are longer; most ratings are 5 stars.}
+\label{fig:data}
+\end{figure}
+
+1395 reviews are exact repeats of another one for example ''favorite store'' appears 71 times and ''super service'' 38 times. If one copy were in training and another in the test set, then we would have leakage and we would have something like the Memorizer which does not give a clear score. We therefore used \texttt{StratifiedGroupKFold} with the normalized text as group in which identical texts always stay on the same side. One of five folds is the test set, the other reviews are for training. All tuning uses grouped 3 fold cross-validation inside the training set. The vectorizers are inside the pipelines, so vocabulary and IDF weights are learned from the training part of each fold only.
+
+Always answering ''positive'' gives accuracy 0.809 and F1 $=0$, so accuracy is not a good measure here. We report, for the negative class, precision $=TP/(TP+FP)$, recall $=TP/(TP+FN)$ and $F_1=2PR/(P+R)$, plus balanced accuracy, ROC-AUC and PR-AUC. \textbf{$F_1$ of the negative class is the main metric.} Hyperparameters are chosen by PR-AUC.
+
+\section{The five approaches}
+The first is bag of words (BoW). We list all the words that appear in at least two training reviews (1339 words). Each review becomes a long list of numbers that says how many times each word is in it. The order of the words is lost, so ''not good'' becomes ''not'' and ''good'' separately. Every word counts the same, so ''the'' is as important as ''late''.
+
+The second is TF-IDF. It uses the same counts, but gives every word a weight. A word that is in many reviews (''food'') gets a small weight. A rare word that tells us something (''cold'', ''wrong'') gets a big weight. Saying the same word many times helps only a little. For word $t$ in review $d$,
+\[
+w_{d,t}=(1+\ln \mathrm{tf}_{d,t})\Big(\ln\tfrac{1+N}{1+\mathrm{df}_t}+1\Big),
+\]
+and then each vector is scaled to length 1. We also use pairs of words, like ''too late'', so we keep a little of the word order. This gives 5288 numbers per review.
+
+The third is VADER, which does not learn anything from our data. It is a ready-made list of words and each word has a score for how positive or negative it is. It also has rules for ''not'', for words like ''very'', for capital letters, for '!' and for ''but''. Each review becomes four numbers: the share of negative, neutral and positive words, and one total score called \texttt{compound}, between $-1$ and $1$. A rule like ''negative if compound is below $t$'' can classify the reviews without any training. VADER knows only English, so it needs the translation (on the Greek texts, 98\% of the scores are exactly 0).
+
+The fourth is the Ollama embeddings. A model that was already trained (\texttt{nomic-embed-text}) reads the whole review and gives back 768 numbers. Reviews with a similar meaning get similar numbers, so ''late'' and ''delay'' end up close. We do not change this model. Only our classifier is trained.
+
+The fifth is the LLM (\texttt{qwen2.5:7b}). Here we do not make vectors at all. The LLM reads the review and writes the label itself, as a JSON answer (temperature 0). We tried three versions on the same 300 test reviews zero-shot on the English translation, zero-shot on the Greek original, and few-shot, where we put the 6 most similar training reviews and their labels in the prompt (RAG). The similar reviews are found with the cosine similarity of the embeddings. In all prompts we tell the model that a complaint about any one of food, service or delivery makes the review negative.
+
+On every vector we train six classifiers: Naive Bayes, logistic regression, SVC with an RBF kernel, random forest, XGBoost and an MLP. Naive Bayes is multinomial for BoW and TF-IDF and Gaussian for VADER and the embeddings and it assumes that the features are independent of each other. To deal with the small number of negative reviews we use class weights (LR, SVC, RF), \texttt{scale\_pos\_weight} (XGBoost) and for Naive Bayes a choice between the real class shares and equal shares as prior. Each model gets 6 random tries of hyperparameters (\texttt{QUICK} mode), scored by PR-AUC in the grouped 3 fold cross-validation. The best try is trained again on the whole training set and tested once on the test set.
+
+\section{Results}
+\subsection{Classical models on the full test set}
+Figure~\ref{fig:heat} shows the $F_1$ for all 24 combinations. Table~\ref{tab:main} shows, for each representation, the best model (chosen with the cross-validation on the training set, not with the test set), Naive Bayes, and the baselines.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{heatmap.png}
+\caption{Test $F_1$ of the negative class for every representation and classifier (1149 reviews).}
+\label{fig:heat}
+\end{figure}
+
+\begin{table}[ht]
+\centering\small
+\caption{Test results on 1149 reviews. ''CV-best'' means chosen by PR-AUC in the cross-validation on the training set. Time = the whole search for hyperparameters (6 tries $\times$ 3 folds) plus the final training.}
+\label{tab:main}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{llcccccr}
+\toprule
+Representation & Model & F1 & Prec. & Recall & Bal.\,acc. & PR-AUC & Time (s)\\
+\midrule
+-- & Majority class & 0.000 & 0.000 & 0.000 & 0.500 & -- & --\\
+VADER & Rule, $t=0.05$ (default) & 0.615 & 0.501 & 0.795 & 0.804 & 0.606 & --\\
+VADER & Rule, $t=0.10$ (tuned on train) & 0.618 & 0.501 & 0.805 & 0.808 & 0.606 & --\\
+\midrule
+BoW & XGBoost (CV-best) & 0.806 & 0.709 & 0.932 & 0.921 & 0.888 & 32.0\\
+BoW & Naive Bayes & 0.808 & 0.721 & 0.918 & 0.917 & 0.871 & 2.0\\
+TF-IDF & Logistic regression (CV-best) & 0.838 & 0.764 & 0.927 & 0.930 & 0.910 & 2.8\\
+TF-IDF & MLP (best test F1) & \textbf{0.862} & 0.870 & 0.855 & 0.912 & 0.905 & 122.5\\
+TF-IDF & Naive Bayes & 0.814 & 0.709 & 0.955 & 0.931 & 0.898 & 2.6\\
+VADER scores & XGBoost (CV-best) & 0.661 & 0.510 & 0.941 & 0.863 & 0.690 & 25.4\\
+VADER scores & Naive Bayes & 0.644 & 0.505 & 0.886 & 0.840 & 0.617 & 0.7\\
+Embeddings & XGBoost (CV-best) & 0.849 & 0.807 & 0.895 & 0.922 & 0.894 & 357.7\\
+Embeddings & Naive Bayes & 0.812 & 0.692 & 0.982 & 0.939 & 0.703 & 1.8\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+TF-IDF and the Ollama embeddings work best, and they are close to each other. TF-IDF gets 0.862 with the MLP and 0.838 with logistic regression. The embeddings get 0.849 with XGBoost and 0.840 with SVC. BoW is lower (about 0.80) and VADER is far behind (about 0.65). The reason is what each vector keeps. TF-IDF keeps the real words, gives more weight to the useful ones and keeps word pairs. The embeddings keep the meaning. BoW keeps the words, but all with the same weight. VADER keeps only the tone in four numbers, so it does not know what the customer complained about.
+
+The order of the classifiers is not the same for every representation. On TF-IDF it is MLP, LR, SVC, NB, RF, XGBoost. On the embeddings it is XGBoost, SVC, LR, RF, MLP, NB. On BoW, Naive Bayes is first and the MLP is last. Random forest and XGBoost are weak on thousands of sparse word columns (XGBoost gets 0.751 on TF-IDF), but good on dense vectors. Also note that the MLP has the best test $F_1$ for TF-IDF, but logistic regression has the better PR-AUC in the cross-validation (0.900 vs 0.898). So logistic regression is the one we would pick without looking at the test set. The difference in $F_1$ between them is 0.024.
+
+Naive Bayes trains in 2-3 seconds and is the best model on BoW (0.808). On TF-IDF it is 0.048 below the best model (0.814 vs 0.862). It finds almost all negative reviews (recall 0.955) but makes many false alarms (precision 0.709), because the equal prior makes it say ''negative'' more often. On the embeddings it has a good $F_1$ (0.812) but a PR-AUC of only 0.703, while the others have 0.85-0.91. The reason is that it assumes the 768 numbers are independent, but they are strongly related, so it is too sure of itself. Multinomial NB cannot be used after a \texttt{StandardScaler}, because it needs counts that are zero or more, and the scaler makes negative values (scikit-learn gives an error).
+
+\subsection{VADER}
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{vader.png}
+\caption{Left: VADER compound score by true class on the test set. Right: $F_1$ of the rule for different thresholds, on the training set (best $t=0.10$).}
+\label{fig:vader}
+\end{figure}
+The rule with the default threshold 0.05 gets $F_1=0.615$. We tuned the threshold on the training data (to $t=0.10$) and got 0.618, which is almost the same. Figure~\ref{fig:vader} (left) shows the problem that many negative reviews have a score of $+0.5$ or more. VADER only counts good and bad words and does not understand the meaning. Here are examples from the data. \emph{''20 minutes you gave, it took 1 hour and 40...''} is a complaint told as a fact, with no negative word. \emph{''... from half an hour came after 1 hour and something ...\ awesome service''} is sarcasm. \emph{''The best''} has 1/1/1 stars, which is probably a wrong click. One positive word like ''good'' in \emph{''Only the prices are good''} is enough for a positive score.
+
+\subsection{Head-to-head comparison on the same 300 reviews}
+The LLM runs use a sample of 300 test reviews (19.0\% negative), with the same share of negative reviews as the test set. All methods are compared on exactly these reviews (Table~\ref{tab:h2h}, Figure~\ref{fig:comp}). For each representation we show the classifier with the best PR-AUC in the cross-validation, and Naive Bayes. The retrieval alone is also a classifier that shows the 6 nearest training reviews vote, and closer reviews count more (kNN vote).
+
+\begin{table}[ht]
+\centering\small
+\caption{Methods on the same 300 test reviews, sorted by $F_1$. The interval is a bootstrap 95\% interval (2000 resamples).}
+\label{tab:h2h}
+\begin{tabular}{lcccc}
+\toprule
+Method & F1 (95\% CI) & Prec. & Recall & Accuracy\\
+\midrule
+Embeddings + XGBoost & 0.847 (0.766-0.913) & 0.820 & 0.877 & 0.940\\
+kNN vote (embeddings) & 0.839 (0.755-0.909) & 0.855 & 0.825 & 0.940\\
+Embeddings + Naive Bayes & 0.832 (0.756-0.897) & 0.712 & 1.000 & 0.923\\
+TF-IDF + logistic regression & 0.822 (0.746-0.893) & 0.736 & 0.930 & 0.923\\
+TF-IDF + Naive Bayes & 0.783 (0.699-0.853) & 0.667 & 0.947 & 0.900\\
+BoW + Naive Bayes & 0.776 (0.692-0.847) & 0.675 & 0.912 & 0.900\\
+BoW + XGBoost & 0.770 (0.685-0.844) & 0.667 & 0.912 & 0.897\\
+VADER scores + XGBoost & 0.671 (0.582-0.747) & 0.514 & 0.965 & 0.820\\
+VADER scores + Naive Bayes & 0.625 (0.528-0.707) & 0.485 & 0.877 & 0.800\\
+LLM zero-shot, English & 0.613 (0.523-0.690) & 0.442 & 1.000 & 0.760\\
+LLM + 6 retrieved examples (RAG) & 0.586 (0.495-0.664) & 0.418 & 0.982 & 0.737\\
+VADER rule ($t=0.05$ and $t=0.10$) & 0.573 (0.470-0.663) & 0.462 & 0.754 & 0.787\\
+LLM zero-shot, Greek original & 0.535 (0.450-0.613) & 0.365 & 1.000 & 0.670\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.82\linewidth]{comparison.png}
+\caption{$F_1$ of the negative class on the same 300 test reviews, with bootstrap 95\% intervals. Blue: vectors + best classifier; green: Naive Bayes; orange: VADER rule; grey: retrieval; purple: LLM.}
+\label{fig:comp}
+\end{figure}
+
+The LLM says ''negative'' too often. All three LLM versions find almost every negative review (recall 0.98-1.00), but their precision is only 0.37-0.44, so more than half of the reviews they flag are positive. Their $F_1$ (0.54-0.61) is lower than every model that uses embeddings, TF-IDF or BoW. The English translation works better than the Greek original ($F_1$ 0.613 vs 0.535, precision 0.442 vs 0.365). So the translation step of the case study did not hurt, and VADER needs it anyway. A few texts lose their meaning in the translation (Section~\ref{sec:err}). The intervals of the two overlap, so this is a tendency and not a proof. Maybe a 7B model simply understands English better than Greek.
+
+The retrieved examples did not help. RAG gets $F_1$ 0.586, zero-shot on the same English text gets 0.613, and the simple kNN vote with the same neighbours gets 0.839. The first comparison shows if examples help the LLM (here they do not). The second shows what the LLM adds on top of the neighbours (here only more false alarms). The useful information is in the labels of the neighbours, which follow the star rule. The LLM's own idea of ''negative'' seems wider than that rule.
+
+\subsection{Statistical comparison}
+The best method (embeddings + XGBoost, 0.847) is \textbf{not} clearly better than the second one (kNN vote, 0.839). McNemar's test looks only at the reviews where the two methods give different answers. They differ on 12 of 300 reviews, 6 in favour of each, so $p=1.0$. The two intervals (0.766-0.913 and 0.755-0.909) are almost the same, and the top four methods are all inside each other's intervals. With 300 reviews the $F_1$ interval is about $\pm0.07$, because only about 57 of the reviews are negative.
+
+How many reviews do we need to tell apart two methods whose $F_1$ differs by 0.03? We estimate it for the paired McNemar test. In Table~\ref{tab:h2h}, an $F_1$ gap of 0.025 goes with an accuracy gap of 0.017 (0.847 vs 0.822), so an $F_1$ gap of 0.03 is about an accuracy gap $\delta\approx0.02$. If the two methods give different answers on a share $d$ of the reviews, the number of reviews we need (to find the difference 80\% of the time, with a 5\% error level) is
+\[
+n\approx\frac{\big(1.96\sqrt{d}+0.84\sqrt{d-\delta^2}\big)^2}{\delta^2}.
+\]
+For $d=4\%$ (what we saw), 6\% and 10\% this gives about 800, 1200 and 2000 reviews. A simulation of the exact test agrees (it finds the difference 77\% of the time with 1200 reviews, and only about 23\% of the time with 300). So 300 reviews were far too few, and our full test set (1149 reviews) is about what we need. This is only an estimate, because McNemar compares right and wrong answers, not $F_1$.
+
+\section{Error analysis}\label{sec:err}
+Table~\ref{tab:err} shows the 12 reviews that most methods get wrong. All 12 are labelled positive, while most methods say negative.
+\begin{table}[ht]
+\centering\small
+\caption{The 12 hardest reviews (English translation, shortened). Stars = quality/service/delivery. Cat.: (a) label noise, (b) mixed opinion, (c) translation problem.}
+\label{tab:err}
+\begin{tabular}{clccc}
+\toprule
+\# & Review & Stars & Wrong & Cat.\\
+\midrule
+0 & Everything delicious but ''catastrophic delay'' in the arrival & 5/5/5 & 1.00 & (a)\\
+1 & In the photo he also had a sauce for the potatoes, but in reality he did not & 3/5/5 & 1.00 & (a)\\
+2 & Different taste of donut than I asked for; quality very poor in content & 3/4/5 & 1.00 & (a)\\
+3 & The strawberries were not nice & 4/5/5 & 1.00 & (a)\\
+4 & Came fast. Ok. The burger is close to McDonald's. Not Good & 3/5/5 & 0.93 & (b)\\
+5 & ''a little coffee made.'' & 3/5/4 & 0.93 & (c)\\
+6 & ''apsogo se ola tha to xana protimisw'' (Greek in Latin letters) & 5/5/5 & 0.93 & (c)\\
+7 & All good, but beware of coffees. Wrong, but forgive & 5/3/5 & 0.86 & (b)\\
+8 & The crepe is a little empty. Otherwise ok & 4/5/5 & 0.86 & (b)\\
+9 & I often appreciate the sandwich, but lately it is obviously poorer & 5/3/4 & 0.86 & (b)\\
+10 & ''fraternal'' & 5/5/5 & 0.79 & (c)\\
+11 & Medium size, moderate content of materials & 3/5/5 & 0.79 & (b)\\
+\bottomrule
+\end{tabular}
+\end{table}
+We sort them like this: (a) label noise 4 of 12 (33\%), (b) mixed opinion 5 (42\%), (c) translation problems 3 (25\%), (d) real model errors 0. We find no real model errors. In all 12 cases the problem is in the text, the translation or the label, not in the model.
+
+Seven of the 12 reviews have a \textbf{3-star} rating. Our rule says that a review is negative only if the lowest rating is below 3, so a 3 counts as positive, even if many of these texts sound negative. This is a problem of the label, not of the models. Together with the translation problems, it means that no model can be perfect. If all 12 were false positives that nobody could avoid, the best possible $F_1$ on the 300 reviews (57 negatives) would be $2\cdot57/(2\cdot57+12)=0.905$. So a realistic limit is a little above our best $F_1$ of 0.86, maybe about 0.9.
+
+\section{From model to business insight}
+A shop owner cares about \emph{their} shop. We predicted every review out-of-fold (grouped 5-fold cross-validation, so no review predicts itself) with the best pipeline from the cross-validation (embeddings + XGBoost). Then we compared the predicted share of negative reviews of each shop with the true share. Across the 29 shops with at least 40 reviews the correlation is \textbf{0.98} (Figure~\ref{fig:shops}). The predicted shares are very close to the true ones, also for the shops with the most predicted complaints (right plot). So even if some single reviews are wrong, the method is good for watching and ranking shops.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{shops.png}
+\caption{Left: true vs predicted share of negative reviews per shop (the size of the point shows the number of reviews). Right: the eight shops with the highest predicted share.}
+\label{fig:shops}
+\end{figure}
+
+\section{Two extra tasks}
+We did two of the extra tasks from the project handout, threshold tuning and the most important words.
+
+The classifiers above use the default threshold 0.5. For the best model from the cross-validation (embeddings + XGBoost) we looked for a better threshold. We took the predicted probabilities of the training reviews from the grouped 3 fold cross-validation and chose the threshold with the best $F_1$ on them, which is 0.41. Then we tested it once on the test set. With the default threshold 0.5 we get $F_1$ 0.849 (precision 0.807, recall 0.895, balanced accuracy 0.922). With 0.41 we get $F_1$ 0.852 (precision 0.798, recall 0.914, balanced accuracy 0.929). So the gain in $F_1$ is only 0.003, which is very small and we do not see it as a real improvement. The lower threshold finds more negative reviews (recall is 0.019 higher) and makes a few more false alarms (precision is 0.009 lower). For the business this direction is fine, because missing an unhappy customer is worse than a false alarm.
+
+For the explanation we trained TF-IDF with logistic regression on the training set, with the best $C$ from the search, and looked at the 20 words with the biggest weights for each class. The words that point to negative are mostly about time and bad food: ''hour'', ''delay'', ''slow'', ''very late'', ''stale'', ''burnt'', ''bad'', ''bad coffee'', ''wrong'', ''poor'', ''worst'', ''crap'' and ''unacceptable''. The words that point to positive are praise and being on time: ''excellent'', ''perfect'', ''flawless'', ''delicious'', ''love'', ''recommend'', ''top quality'', ''very good'', ''fast'' and ''never late''. This makes sense and shows that the model uses real complaints (time and food quality). It also shows why the pairs of words help: ''never late'' points to positive and ''very late'' to negative, and with single words the model could not separate them. A few words look strange (''carpets'', ''an'', ''in'', ''choice fast'', ''store fast''). We did not look into them, but they probably come from a few reviews and are not important.
+
+\section{Deployment recommendation}
+We recommend \textbf{TF-IDF with logistic regression} (or TF-IDF with the MLP, if the small gain is worth it). On the full test set it gets $F_1$ 0.838 with LR and 0.862 with the MLP, and LR finds 93\% of the negative reviews (recall 0.93), so few unhappy customers are missed. That is what the business needs. The search for hyperparameters plus the final training took 2.8~s for LR and 122~s for the MLP on a laptop, and we can explain the model with its word weights. The embeddings + XGBoost option is about as good (0.849) but slower. Computing the embeddings of 5749 reviews took 7~min 42~s, which is about 13 minutes per 10000 reviews, and the XGBoost search took about 6 minutes. It gives no real gain over TF-IDF.
+
+The LLM is too slow and not good enough. It needs 3.9~s per review zero-shot (about 11 hours per 10000 reviews) and 12.7~s per review with retrieved examples (about 35 hours). Its $F_1$ is 0.54-0.61 and its precision is below 0.45, so it gives too many false alarms. About privacy everything runs on our own machine with Ollama, so no review is sent anywhere, and the first names were removed from the data. We would use the LLM only on a few uncertain reviews, or to write a short reason for a review that is already flagged, with a person checking. We would not use it to label all reviews.
+
+\section{Limitations}
+(i) We used one train/test split and \texttt{QUICK} mode (6 random tries per model), so differences of a few points between the top models are not reliable. (ii) The LLM comparison uses only 300 reviews and one prompt that we did not tune. A stricter prompt could give a better precision, but tuning it on the test reviews would not be fair. (iii) We used only one small LLM (7B). (iv) The label itself is noisy, mostly at the 3-star border. (v) We did not time the prediction step of the classical models separately.
+
+\section*{References}
+\small
+\noindent Hutto \& Gilbert (2014), \emph{VADER}, ICWSM. Salton \& Buckley (1988), term weighting. Nussbaum et al.\ (2024), \emph{Nomic Embed}. Sun et al.\ (2023), \emph{Text Classification via Large Language Models} (arXiv:2305.08377). Fotis, Houstis \& Vavalis, case-study slides \emph{Sentiment Analysis of efood reviews}.
+\end{document}
